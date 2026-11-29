@@ -11,6 +11,7 @@
     "dialog:default",
     "android-documents:allow-ensureMicrophonePermission",
     "android-documents:allow-shareTake",
+    "android-documents:allow-openVideoPrompt",
     "android-documents:allow-pickDirectory",
     "android-documents:allow-getSavedDirectory",
     "android-documents:allow-consumePendingImport",
