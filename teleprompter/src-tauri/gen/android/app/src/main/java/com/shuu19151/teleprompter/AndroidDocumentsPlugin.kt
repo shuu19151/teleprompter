@@ -166,6 +166,19 @@ class AndroidDocumentsPlugin(private val activity: Activity) : Plugin(activity) 
   }
 
   @Command
+  fun openVideoPrompt(invoke: Invoke) {
+    val args = invoke.getArgs()
+    val intent = Intent(activity, VideoPromptActivity::class.java).apply {
+      putExtra(VideoPromptActivity.EXTRA_TITLE, args.optString("title", "Teleprompter"))
+      putExtra(VideoPromptActivity.EXTRA_BODY, args.optString("body", ""))
+      putExtra(VideoPromptActivity.EXTRA_SPEED, args.optInt("speed", 20))
+      putExtra(VideoPromptActivity.EXTRA_TEXT_SIZE, args.optInt("textSize", 24))
+    }
+    activity.startActivity(intent)
+    invoke.resolve()
+  }
+
+  @Command
   fun getSavedDirectory(invoke: Invoke) {
     ioExecutor.execute {
       try {

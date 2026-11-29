@@ -10,6 +10,7 @@ import {
 } from './reader-math.js'
 
 const MIC_ICON = `<svg class="mic-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M8.5 21h7"/></svg>`
+const ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
 
 export function renderScriptHtml(body, escapeHtml) {
   return body
@@ -122,6 +123,26 @@ export function createReaderView({
     document.querySelector('#rec-stage')?.addEventListener('click', () => {
       void recording.toggleRecording()
     })
+    document.querySelector('#video')?.addEventListener('click', async () => {
+      if (recording.recordingActive()) {
+        recording.showRecMessage('Stop the audio recording before opening camera.')
+        return
+      }
+      const essay = current()
+      if (!essay) return
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
+        await invoke('plugin:android-documents|openVideoPrompt', {
+          title: essay.title,
+          body: essay.body,
+          speed: getSpeed(),
+          textSize: getFontSize(),
+        })
+      } catch (error) {
+        const detail = error?.message || String(error || '')
+        recording.showRecMessage(detail ? `Could not open the video camera: ${detail}` : 'Could not open the video camera.')
+      }
+    })
     recording.bindMicPicker()
     recording.renderMicSelects()
     document.querySelector('#recorder-stop')?.addEventListener('click', () => {
@@ -217,6 +238,7 @@ export function createReaderView({
           <span class="rec-dot" aria-hidden="true"></span>
           <span>Rec</span>
         </button>
+        ${ANDROID ? '<button class="btn video" id="video" type="button" aria-label="Record video">Video</button>' : ''}
         <div class="sliders">
           <label class="speed">
             Speed

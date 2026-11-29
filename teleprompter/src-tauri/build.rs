@@ -20,6 +20,7 @@ fn main() {
     tauri_build::InlinedPlugin::new().commands(&[
       "ensureMicrophonePermission",
       "shareTake",
+      "openVideoPrompt",
       "pickDirectory",
       "getSavedDirectory",
       "consumePendingImport",
