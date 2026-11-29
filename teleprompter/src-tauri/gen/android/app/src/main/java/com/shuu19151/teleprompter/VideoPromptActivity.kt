@@ -32,7 +32,10 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
+import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -46,6 +49,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.FileNotFoundException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -61,6 +65,7 @@ class VideoPromptActivity : AppCompatActivity() {
   }
 
   private enum class CaptureState { Ready, Starting, Recording, Saving, Error }
+  private enum class OutputResult { Usable, Empty, Unverified }
   private lateinit var previewView: PreviewView
   private lateinit var promptScroll: ScrollView
   private lateinit var recordButton: Button
@@ -127,6 +132,12 @@ class VideoPromptActivity : AppCompatActivity() {
     super.onCreate(savedInstanceState)
     WindowCompat.setDecorFitsSystemWindows(window, false)
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    // Edge-to-edge ignores bar colors on Android 15+, so only control icons and scrim.
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+      isAppearanceLightStatusBars = false
+      isAppearanceLightNavigationBars = false
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
     setContentView(buildContent())
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() = requestExit()
@@ -160,7 +171,7 @@ class VideoPromptActivity : AppCompatActivity() {
 
   private fun buildContent(): View {
     val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-    previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+    previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
     root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
     val overlay = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     ViewCompat.setOnApplyWindowInsetsListener(overlay) { view, insets ->
@@ -180,7 +191,7 @@ class VideoPromptActivity : AppCompatActivity() {
         setTextColor(Color.WHITE)
         textSize = intent.getIntExtra(EXTRA_TEXT_SIZE, 24).coerceIn(18, 52).toFloat()
         setLineSpacing(10f, 1.15f)
-        setPadding(32, 80, 32, 240)
+        setPadding(dp(16), dp(24), dp(16), dp(120))
       }, FrameLayout.LayoutParams(-1, -2))
     }
     val top = LinearLayout(this).apply {
@@ -208,9 +219,10 @@ class VideoPromptActivity : AppCompatActivity() {
     overlay.addView(top, LinearLayout.LayoutParams(-1, -2))
 
     val promptArea = FrameLayout(this).apply {
-      addView(promptScroll, FrameLayout.LayoutParams(-1, 0, Gravity.CENTER))
+      // Keep the script near the lens so the reader's eyes stay close to the camera.
+      addView(promptScroll, FrameLayout.LayoutParams(-1, 0, Gravity.TOP))
       addOnLayoutChangeListener { _, _, topEdge, _, bottomEdge, _, _, _, _ ->
-        val height = (bottomEdge - topEdge).coerceIn(0, dp(260))
+        val height = (bottomEdge - topEdge).coerceIn(0, dp(220))
         if (promptScroll.layoutParams.height != height) {
           promptScroll.layoutParams = promptScroll.layoutParams.apply { this.height = height }
         }
@@ -281,27 +293,38 @@ class VideoPromptActivity : AppCompatActivity() {
     bindingCamera = true
     recordButton.isEnabled = false
     flipButton.isEnabled = false
-    val selector = if (frontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
     val future = ProcessCameraProvider.getInstance(this)
     future.addListener({
       try {
         val provider = future.get()
-        check(provider.hasCamera(selector)) { "Selected camera is not available." }
+        val hasFront = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+        val hasBack = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
+        check(hasFront || hasBack) { "No camera is available." }
+        // Fall back to the other lens when the preferred one does not exist.
+        if (frontCamera && !hasFront) frontCamera = false
+        else if (!frontCamera && !hasBack) frontCamera = true
+        val selector = if (frontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         val preferredQualities = listOf(Quality.FHD, Quality.HD)
         val cameraInfo = provider.getCameraInfo(selector)
         val supportedQualities = Recorder.getVideoCapabilities(cameraInfo).getSupportedQualities(DynamicRange.SDR)
         check(preferredQualities.any { it in supportedQualities }) { "This camera does not support 1080p or 720p video." }
-        val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+        // Match the 16:9 recording so the preview shows the recorded framing.
+        val previewResolution = ResolutionSelector.Builder()
+          .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+          .build()
+        val preview = Preview.Builder().setResolutionSelector(previewResolution).build()
+          .also { it.surfaceProvider = previewView.surfaceProvider }
         val recorder = Recorder.Builder()
           .setQualitySelector(QualitySelector.fromOrderedList(preferredQualities))
           .build()
-        val capture = VideoCapture.withOutput(recorder)
+        val capture = VideoCapture.Builder(recorder)
+          .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
+          .build()
         provider.unbindAll()
         provider.bindToLifecycle(this, selector, preview, capture)
         cameraProvider = provider
         videoCapture = capture
-        canFlip = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) &&
-          provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
+        canFlip = hasFront && hasBack
         statusMessage = null
         state = CaptureState.Ready
       } catch (error: Exception) {
@@ -343,12 +366,15 @@ class VideoPromptActivity : AppCompatActivity() {
       val startedRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
         when (event) {
           is VideoRecordEvent.Start -> {
-            state = CaptureState.Recording
-            recordingStartedAt = SystemClock.elapsedRealtime()
-            timerText.removeCallbacks(recordingClock)
-            timerText.post(recordingClock)
-            startText()
-            renderCameraState()
+            // A stop requested while starting must not be overwritten by a late Start.
+            if (state == CaptureState.Starting) {
+              state = CaptureState.Recording
+              recordingStartedAt = SystemClock.elapsedRealtime()
+              timerText.removeCallbacks(recordingClock)
+              timerText.post(recordingClock)
+              startText()
+              renderCameraState()
+            }
           }
           is VideoRecordEvent.Finalize -> finishRecording(event)
         }
@@ -373,20 +399,23 @@ class VideoPromptActivity : AppCompatActivity() {
   }
 
   private fun finishRecording(event: VideoRecordEvent.Finalize) {
+    exitConfirmation?.dismiss()
+    exitConfirmation = null
     recording?.close()
     recording = null
     timerText.removeCallbacks(recordingClock)
     stopText()
     unlockCaptureOrientation()
 
-    val retained = if (event.hasError()) reconcileInterruptedOutput(event) else true
+    val result = if (event.hasError()) reconcileInterruptedOutput(event) else OutputResult.Usable
     val message = when {
       !event.hasError() -> "Video saved to $VIDEO_PATH"
-      retained -> "Recording interrupted. Saved usable video in $VIDEO_PATH."
+      result == OutputResult.Usable -> "Recording interrupted. Saved usable video in $VIDEO_PATH."
+      result == OutputResult.Unverified -> "Recording interrupted. Check the video in $VIDEO_PATH; it may be damaged."
       else -> "Video could not be saved (${event.error})"
     }
     statusMessage = message
-    state = if (retained) CaptureState.Ready else CaptureState.Error
+    state = if (result == OutputResult.Usable) CaptureState.Ready else CaptureState.Error
     renderCameraState()
     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     if (exitAfterSave) finish()
@@ -401,7 +430,7 @@ class VideoPromptActivity : AppCompatActivity() {
     recordDot.visibility = if (state == CaptureState.Recording) View.VISIBLE else View.INVISIBLE
 
     statusText.text = statusMessage ?: when (state) {
-      CaptureState.Ready -> if (hasMicrophonePermission) "Ready" else "Ready · No microphone"
+      CaptureState.Ready -> "Ready"
       CaptureState.Starting -> "Starting…"
       CaptureState.Recording -> "Recording"
       CaptureState.Saving -> "Saving…"
@@ -491,35 +520,47 @@ class VideoPromptActivity : AppCompatActivity() {
     canFlip = false
   }
 
-  private fun reconcileInterruptedOutput(event: VideoRecordEvent.Finalize): Boolean {
+  private fun reconcileInterruptedOutput(event: VideoRecordEvent.Finalize): OutputResult {
     val uri = event.outputResults.outputUri
     Log.w(TAG, "Video finalization interrupted (CameraX error ${event.error})")
-    if (uri == Uri.EMPTY) return false
+    if (uri == Uri.EMPTY) return OutputResult.Empty
     return try {
       val bytes = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
       if (bytes == 0L) {
         contentResolver.delete(uri, null, null)
-        return false
+        return OutputResult.Empty
       }
-      val metadata = MediaMetadataRetriever()
-      val playable = try {
-        metadata.setDataSource(this, uri)
-        val duration = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        val hasVideo = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
-        duration != null && duration > 0 && hasVideo
-      } finally {
-        metadata.release()
+      val playable = isPlayableVideo(uri)
+      if (!playable && event.recordingStats.recordedDurationNanos == 0L) {
+        contentResolver.delete(uri, null, null)
+        return OutputResult.Empty
       }
-      if (playable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      // Never leave a kept file hidden as pending.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
       }
-      if (!playable && (bytes ?: -1L) >= 0 && event.recordingStats.recordedDurationNanos == 0L) {
-        contentResolver.delete(uri, null, null)
-        false
-      } else playable || bytes != 0L
+      if (playable) OutputResult.Usable else OutputResult.Unverified
+    } catch (error: FileNotFoundException) {
+      Log.w(TAG, "The interrupted video file does not exist", error)
+      OutputResult.Empty
     } catch (error: Exception) {
       Log.w(TAG, "Could not verify the interrupted video file", error)
-      true
+      OutputResult.Unverified
+    }
+  }
+
+  private fun isPlayableVideo(uri: Uri): Boolean {
+    val metadata = MediaMetadataRetriever()
+    return try {
+      metadata.setDataSource(this, uri)
+      val duration = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+      val hasVideo = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
+      duration != null && duration > 0 && hasVideo
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not read the video metadata", error)
+      false
+    } finally {
+      metadata.release()
     }
   }
 
