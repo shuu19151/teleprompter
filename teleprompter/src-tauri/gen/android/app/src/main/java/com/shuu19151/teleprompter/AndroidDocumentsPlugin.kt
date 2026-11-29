@@ -174,8 +174,21 @@ class AndroidDocumentsPlugin(private val activity: Activity) : Plugin(activity) 
       putExtra(VideoPromptActivity.EXTRA_SPEED, args.optInt("speed", 20))
       putExtra(VideoPromptActivity.EXTRA_TEXT_SIZE, args.optInt("textSize", 24))
     }
-    activity.startActivity(intent)
-    invoke.resolve()
+    startActivityForResult(invoke, intent, "videoPromptCallback")
+  }
+
+  @ActivityCallback
+  fun videoPromptCallback(invoke: Invoke, result: ActivityResult) {
+    val ret = JSObject()
+    result.data?.let { data ->
+      if (data.hasExtra(VideoPromptActivity.EXTRA_SPEED)) {
+        ret.put("speed", data.getIntExtra(VideoPromptActivity.EXTRA_SPEED, 20))
+      }
+      if (data.hasExtra(VideoPromptActivity.EXTRA_TEXT_SIZE)) {
+        ret.put("textSize", data.getIntExtra(VideoPromptActivity.EXTRA_TEXT_SIZE, 32))
+      }
+    }
+    invoke.resolve(ret)
   }
 
   @Command

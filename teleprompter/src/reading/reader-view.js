@@ -115,6 +115,20 @@ export function createReaderView({
     recorderResizeObserver.observe(visual)
   }
 
+  /** Keep the speed and size chosen on the video screen. */
+  function applyVideoSettings(result) {
+    if (Number.isInteger(result?.speed) && result.speed !== getSpeed()) {
+      setSpeed(result.speed)
+      const input = document.querySelector('#speed')
+      if (input) input.value = String(result.speed)
+    }
+    if (Number.isInteger(result?.textSize) && result.textSize !== getFontSize()) {
+      applyFontSize(result.textSize)
+      const input = document.querySelector('#font-size')
+      if (input) input.value = String(result.textSize)
+    }
+  }
+
   function bindSheet() {
     document.querySelector('#run')?.addEventListener('click', toggleRun)
     document.querySelector('#rec')?.addEventListener('click', () => {
@@ -132,12 +146,13 @@ export function createReaderView({
       if (!essay) return
       try {
         const { invoke } = await import('@tauri-apps/api/core')
-        await invoke('plugin:android-documents|openVideoPrompt', {
+        const result = await invoke('plugin:android-documents|openVideoPrompt', {
           title: essay.title,
           body: essay.body,
           speed: getSpeed(),
           textSize: getFontSize(),
         })
+        applyVideoSettings(result)
       } catch (error) {
         const detail = error?.message || String(error || '')
         recording.showRecMessage(detail ? `Could not open the video camera: ${detail}` : 'Could not open the video camera.')

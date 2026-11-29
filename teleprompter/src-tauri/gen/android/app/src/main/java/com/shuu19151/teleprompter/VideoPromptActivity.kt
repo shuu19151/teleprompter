@@ -5,7 +5,12 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -16,20 +21,25 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
 import androidx.camera.core.MirrorMode
@@ -53,6 +63,9 @@ import java.io.FileNotFoundException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 class VideoPromptActivity : AppCompatActivity() {
   companion object {
@@ -62,21 +75,58 @@ class VideoPromptActivity : AppCompatActivity() {
     const val EXTRA_TEXT_SIZE = "textSize"
     private const val TAG = "VideoPromptActivity"
     private const val VIDEO_PATH = "Movies/Teleprompter"
+    private const val PREFS = "video_prompt"
+    private const val KEY_COUNTDOWN = "countdownSeconds"
+    private const val SPEED_MIN = 1
+    private const val SPEED_MAX = 50
+    // Same range as the reading screen (reader-layout.js).
+    private const val SIZE_MIN = 24
+    private const val SIZE_MAX = 56
+    private const val COUNTDOWN_MAX = 10
+    private const val GUIDE_RATIO = 0.28f
+    private const val SKIP_RATIO = 0.3f
+    // Dark theme tokens from src/style.css.
+    private const val PAPER = 0xFF211E1A.toInt()
+    private const val SHEET = 0xF228241F.toInt()
+    private const val LINE_STRONG = 0xFF4A433A.toInt()
+    private const val INK = 0xFFEFE6D6.toInt()
+    private const val MUTED = 0xFFA3998B.toInt()
+    private const val RUST = 0xFFE8834D.toInt()
+    private const val RECORD_RED = 0xFFE5484D.toInt()
+    private const val SCRIM = 0xB3211E1A.toInt()
   }
 
-  private enum class CaptureState { Ready, Starting, Recording, Saving, Error }
+  private enum class CaptureState { Ready, Countdown, Starting, Recording, Saving, Error }
   private enum class OutputResult { Usable, Empty, Unverified }
   private lateinit var previewView: PreviewView
+  private lateinit var overlay: LinearLayout
+  private lateinit var mainColumn: LinearLayout
+  private lateinit var dock: LinearLayout
+  private lateinit var promptArea: FrameLayout
   private lateinit var promptScroll: ScrollView
-  private lateinit var recordButton: Button
-  private lateinit var runButton: Button
-  private lateinit var flipButton: Button
+  private lateinit var promptText: TextView
+  private lateinit var guideLine: View
+  private lateinit var guideArrow: TextView
+  private lateinit var countdownText: TextView
+  private lateinit var backButton: ImageButton
+  private lateinit var recordButton: FrameLayout
+  private lateinit var recordShape: View
+  private lateinit var flipButton: ImageButton
+  private lateinit var idleSettingsButton: ImageButton
+  private lateinit var recordingSettingsButton: ImageButton
+  private lateinit var playButton: ImageButton
   private lateinit var statusText: TextView
   private lateinit var timerText: TextView
-  private lateinit var recordDot: TextView
   private lateinit var microphoneText: TextView
   private lateinit var cameraActions: LinearLayout
-  private lateinit var settingsButton: Button
+  private lateinit var appSettingsButton: TextView
+  private lateinit var buttonRow: LinearLayout
+  private lateinit var zoomRow: LinearLayout
+  private lateinit var sheet: ScrollView
+  private lateinit var zoomSlider: SeekBar
+  private lateinit var zoomValue: TextView
+  private lateinit var zoomSettingRow: View
+  private lateinit var countdownSlider: SeekBar
   private var cameraProvider: ProcessCameraProvider? = null
   private var videoCapture: VideoCapture<Recorder>? = null
   private var recording: Recording? = null
@@ -94,15 +144,57 @@ class VideoPromptActivity : AppCompatActivity() {
   private var scrolling = false
   private var lastFrameNanos = 0L
   private var scrollRemainderPx = 0f
-  private val scrollSpeedDpPerSecond by lazy { intent.getIntExtra(EXTRA_SPEED, 20).coerceIn(1, 50) * 2.5f }
+  private var speed = 20
+  private var textSizeSp = 32
+  private var countdownSeconds = 3
+  private var countdownRemaining = 0
+  private var camera: Camera? = null
+  private var zoomRatio = 1f
+  private var minZoom = 1f
+  private var maxZoom = 1f
+  private var zoomPresets = emptyList<Float>()
+  private var pinching = false
+  private var touchingScript = false
+  // Character offset and fraction of its line that sit on the guide, kept across reflows.
+  private var pendingAnchor: Pair<Int, Float>? = null
+  private val bodyFont: Typeface by lazy { resources.getFont(R.font.literata_regular) }
+  private val uiFont: Typeface by lazy { resources.getFont(R.font.jetbrains_mono_regular) }
+
+  private val scaleDetector by lazy {
+    ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+      override fun onScale(detector: ScaleGestureDetector): Boolean {
+        setZoom(zoomRatio * detector.scaleFactor)
+        return true
+      }
+    }).apply { isQuickScaleEnabled = false }
+  }
+
+  private val countdownTick = object : Runnable {
+    override fun run() {
+      if (state != CaptureState.Countdown) return
+      if (countdownRemaining <= 0) {
+        countdownText.visibility = View.GONE
+        startRecording()
+        return
+      }
+      countdownText.text = countdownRemaining.toString()
+      countdownText.visibility = View.VISIBLE
+      countdownRemaining -= 1
+      countdownText.postDelayed(this, 1000)
+    }
+  }
 
   private val scrollFrame = object : Runnable {
     override fun run() {
       if (!scrolling) return
+      if (!promptScroll.canScrollVertically(1)) {
+        stopText()
+        return
+      }
       val now = System.nanoTime()
-      if (lastFrameNanos != 0L) {
+      if (lastFrameNanos != 0L && !touchingScript) {
         val seconds = ((now - lastFrameNanos) / 1_000_000_000f).coerceAtMost(0.05f)
-        scrollRemainderPx += scrollSpeedDpPerSecond * resources.displayMetrics.density * seconds
+        scrollRemainderPx += speed * 2.5f * resources.displayMetrics.density * seconds
         val wholePixels = scrollRemainderPx.toInt()
         if (wholePixels > 0) {
           promptScroll.scrollBy(0, wholePixels)
@@ -118,7 +210,7 @@ class VideoPromptActivity : AppCompatActivity() {
     override fun run() {
       if (state != CaptureState.Recording) return
       val seconds = (SystemClock.elapsedRealtime() - recordingStartedAt) / 1000
-      timerText.text = String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
+      timerText.text = String.format(Locale.US, "● %02d:%02d", seconds / 60, seconds % 60)
       timerText.postDelayed(this, 1000 - (SystemClock.elapsedRealtime() - recordingStartedAt) % 1000)
     }
   }
@@ -138,9 +230,17 @@ class VideoPromptActivity : AppCompatActivity() {
       isAppearanceLightNavigationBars = false
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
+    speed = intent.getIntExtra(EXTRA_SPEED, 20).coerceIn(SPEED_MIN, SPEED_MAX)
+    textSizeSp = intent.getIntExtra(EXTRA_TEXT_SIZE, 32).coerceIn(SIZE_MIN, SIZE_MAX)
+    countdownSeconds = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_COUNTDOWN, 3)
+      .coerceIn(0, COUNTDOWN_MAX)
+    publishResult()
     setContentView(buildContent())
+    applyOrientation()
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-      override fun handleOnBackPressed() = requestExit()
+      override fun handleOnBackPressed() {
+        if (sheet.visibility == View.VISIBLE) showSettings(false) else requestExit()
+      }
     })
     renderCameraState()
   }
@@ -156,6 +256,7 @@ class VideoPromptActivity : AppCompatActivity() {
 
   override fun onPause() {
     exitConfirmation?.dismiss()
+    cancelCountdown()
     requestRecordingStop()
     stopText()
     super.onPause()
@@ -169,122 +270,442 @@ class VideoPromptActivity : AppCompatActivity() {
     super.onDestroy()
   }
 
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    rememberAnchor()
+    super.onConfigurationChanged(newConfig)
+    applyOrientation()
+  }
+
+  // Two fingers zoom the camera; one finger keeps scrolling the script and pressing buttons.
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    scaleDetector.onTouchEvent(event)
+    if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && !pinching) {
+      pinching = true
+      val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+      super.dispatchTouchEvent(cancel)
+      cancel.recycle()
+    }
+    if (pinching) {
+      if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+        pinching = false
+      }
+      return true
+    }
+    return super.dispatchTouchEvent(event)
+  }
+
   private fun buildContent(): View {
-    val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-    previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
+    val root = FrameLayout(this).apply { setBackgroundColor(PAPER) }
+    previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
     root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
-    val overlay = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    ViewCompat.setOnApplyWindowInsetsListener(overlay) { view, insets ->
-      val safeArea = insets.getInsets(
+    // Dims the preview only, so white text stays readable. The recording is not affected.
+    root.addView(View(this).apply { setBackgroundColor(0x4D000000) }, FrameLayout.LayoutParams(-1, -1))
+    val safeArea = FrameLayout(this)
+    ViewCompat.setOnApplyWindowInsetsListener(safeArea) { view, insets ->
+      val bars = insets.getInsets(
         WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
       )
-      view.setPadding(safeArea.left, safeArea.top, safeArea.right, safeArea.bottom)
+      view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
       insets
     }
-    root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+    root.addView(safeArea, FrameLayout.LayoutParams(-1, -1))
 
-    promptScroll = ScrollView(this).apply {
-      setBackgroundColor(0x66000000)
-      isVerticalScrollBarEnabled = false
-      addView(TextView(this@VideoPromptActivity).apply {
-        text = intent.getStringExtra(EXTRA_BODY).orEmpty()
-        setTextColor(Color.WHITE)
-        textSize = intent.getIntExtra(EXTRA_TEXT_SIZE, 24).coerceIn(18, 52).toFloat()
-        setLineSpacing(10f, 1.15f)
-        setPadding(dp(16), dp(24), dp(16), dp(120))
-      }, FrameLayout.LayoutParams(-1, -2))
-    }
-    val top = LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-      setPadding(dp(12), dp(8), dp(12), dp(8))
-      setBackgroundColor(0x55000000)
-      addView(button("Back", ::requestExit))
-      addView(TextView(this@VideoPromptActivity).apply {
-        text = intent.getStringExtra(EXTRA_TITLE) ?: "Teleprompter"
-        setTextColor(Color.WHITE)
-        textSize = 16f
-        maxLines = 2
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(dp(16), 0, dp(16), 0)
-      }, LinearLayout.LayoutParams(0, -2, 1f))
-      flipButton = button("Flip") {
-        if (canFlip && !captureInProgress() && !bindingCamera) {
-          frontCamera = !frontCamera
-          bindCamera()
-        }
-      }
-      addView(flipButton)
-    }
-    overlay.addView(top, LinearLayout.LayoutParams(-1, -2))
+    overlay = LinearLayout(this)
+    safeArea.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+    mainColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    mainColumn.addView(buildTopBar(), LinearLayout.LayoutParams(-1, -2))
+    mainColumn.addView(buildPromptArea(), LinearLayout.LayoutParams(-1, 0, 1f))
+    overlay.addView(mainColumn)
+    dock = buildDock()
+    overlay.addView(dock)
 
-    val promptArea = FrameLayout(this).apply {
-      // Keep the script near the lens so the reader's eyes stay close to the camera.
-      addView(promptScroll, FrameLayout.LayoutParams(-1, 0, Gravity.TOP))
-      addOnLayoutChangeListener { _, _, topEdge, _, bottomEdge, _, _, _, _ ->
-        val height = (bottomEdge - topEdge).coerceIn(0, dp(220))
-        if (promptScroll.layoutParams.height != height) {
-          promptScroll.layoutParams = promptScroll.layoutParams.apply { this.height = height }
-        }
-      }
-    }
-    overlay.addView(promptArea, LinearLayout.LayoutParams(-1, 0, 1f))
-
-    val footer = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      setPadding(dp(12), dp(8), dp(12), dp(10))
-      setBackgroundColor(0xAA000000.toInt())
-    }
-    val statusRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-    recordDot = statusLabel().apply {
-      text = "●"
-      setTextColor(0xFFFF6565.toInt())
-      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-      setPadding(0, 0, dp(6), 0)
-    }
-    statusText = statusLabel().apply {
-      ViewCompat.setAccessibilityLiveRegion(this, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE)
-    }
-    timerText = statusLabel()
-    statusRow.addView(recordDot)
-    statusRow.addView(statusText, LinearLayout.LayoutParams(0, -2, 1f))
-    statusRow.addView(timerText)
-    footer.addView(statusRow)
-    microphoneText = statusLabel().apply { text = "No microphone" }
-    footer.addView(microphoneText)
-
-    cameraActions = LinearLayout(this).apply {
-      addView(button("Retry") {
-        if (hasPermission(Manifest.permission.CAMERA)) bindCamera()
-        else requestPermissions(includeMicrophone = false)
-      })
-      settingsButton = button("App settings", ::openAppSettings)
-      addView(settingsButton)
-    }
-    footer.addView(cameraActions)
-
-    val controls = LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER
-      setPadding(0, dp(4), 0, 0)
-    }
-    runButton = button("Run") { if (scrolling) stopText() else startText() }
-    recordButton = button("Record") { toggleRecording() }.apply { isEnabled = false }
-    controls.addView(runButton, LinearLayout.LayoutParams(0, dp(52), 1f))
-    controls.addView(recordButton, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(12) })
-    footer.addView(controls)
-    overlay.addView(footer, LinearLayout.LayoutParams(-1, -2))
+    sheet = buildSheet()
+    safeArea.addView(sheet)
     return root
   }
 
-  private fun statusLabel() = TextView(this).apply {
-    setTextColor(Color.WHITE)
-    textSize = 13f
+  private fun buildTopBar() = LinearLayout(this).apply {
+    gravity = Gravity.CENTER_VERTICAL
+    setPadding(dp(16), dp(8), dp(16), dp(8))
+    backButton = iconButton(R.drawable.ic_video_back, "Back") { requestExit() }
+    addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+    addView(label(intent.getStringExtra(EXTRA_TITLE) ?: "Teleprompter", 13f).apply {
+      gravity = Gravity.CENTER
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+      setShadowLayer(6f, 0f, 1f, Color.BLACK)
+      setPadding(dp(12), 0, dp(12), 0)
+    }, LinearLayout.LayoutParams(0, -2, 1f))
+    addView(View(this@VideoPromptActivity), LinearLayout.LayoutParams(dp(48), dp(48)))
   }
 
-  private fun button(label: String, action: () -> Unit) = Button(this).apply {
-    text = label
-    isAllCaps = false
+  private fun buildPromptArea(): View {
+    promptText = TextView(this).apply {
+      text = intent.getStringExtra(EXTRA_BODY).orEmpty()
+      typeface = bodyFont
+      setTextColor(Color.WHITE)
+      textSize = textSizeSp.toFloat()
+      gravity = Gravity.CENTER_HORIZONTAL
+      setLineSpacing(0f, 1.25f)
+      setShadowLayer(8f, 0f, 2f, 0xE6000000.toInt())
+      setPadding(dp(28), 0, dp(28), 0)
+      addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> restoreAnchor() }
+    }
+    val tapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+      override fun onDown(event: MotionEvent) = true
+      override fun onSingleTapUp(event: MotionEvent): Boolean {
+        if (scrolling) stopText() else if (state == CaptureState.Recording) startText()
+        return true
+      }
+    })
+    promptScroll = ScrollView(this).apply {
+      isVerticalScrollBarEnabled = false
+      isVerticalFadingEdgeEnabled = true
+      setFadingEdgeLength(dp(56))
+      overScrollMode = View.OVER_SCROLL_NEVER
+      addView(promptText, FrameLayout.LayoutParams(-1, -2))
+      setOnTouchListener { _, event ->
+        tapDetector.onTouchEvent(event)
+        touchingScript = event.actionMasked != MotionEvent.ACTION_UP &&
+          event.actionMasked != MotionEvent.ACTION_CANCEL
+        false
+      }
+    }
+    guideLine = View(this).apply { setBackgroundColor(RUST) }
+    guideArrow = label("▶", 18f).apply { setTextColor(RUST) }
+    countdownText = label("", 96f).apply {
+      gravity = Gravity.CENTER
+      setShadowLayer(12f, 0f, 2f, Color.BLACK)
+      visibility = View.GONE
+      ViewCompat.setAccessibilityLiveRegion(this, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE)
+    }
+    promptArea = FrameLayout(this).apply {
+      addView(promptScroll, FrameLayout.LayoutParams(-1, -1))
+      addView(guideLine, FrameLayout.LayoutParams(-1, dp(2)).apply {
+        marginStart = dp(28)
+        marginEnd = dp(20)
+      })
+      addView(guideArrow, FrameLayout.LayoutParams(-2, dp(28)).apply { marginStart = dp(8) })
+      addView(countdownText, FrameLayout.LayoutParams(-1, -1))
+      addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ -> placeGuide(bottom - top) }
+    }
+    return promptArea
+  }
+
+  // The first line starts on the guide and the last line can still reach it.
+  private fun placeGuide(height: Int) {
+    val guide = (height * GUIDE_RATIO).toInt()
+    if (height <= 0 || (promptText.paddingTop == guide && promptText.paddingBottom == height - guide)) return
+    promptArea.post {
+      promptText.setPadding(dp(28), guide, dp(28), height - guide)
+      guideLine.translationY = (guide - dp(2)).toFloat()
+      guideArrow.translationY = (guide - dp(15)).toFloat()
+    }
+  }
+
+  private fun buildDock() = LinearLayout(this).apply {
+    orientation = LinearLayout.VERTICAL
+    gravity = Gravity.CENTER
+    setPadding(dp(16), dp(4), dp(16), dp(12))
+    statusText = label("", 12f).apply {
+      gravity = Gravity.CENTER
+      background = rounded(SCRIM, 12)
+      setPadding(dp(12), dp(6), dp(12), dp(6))
+      ViewCompat.setAccessibilityLiveRegion(this, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE)
+    }
+    addView(statusText, LinearLayout.LayoutParams(-2, -2))
+    microphoneText = label("No microphone", 12f).apply {
+      setTextColor(RUST)
+      setShadowLayer(6f, 0f, 1f, Color.BLACK)
+    }
+    addView(microphoneText, LinearLayout.LayoutParams(-2, -2))
+    cameraActions = LinearLayout(this@VideoPromptActivity).apply {
+      gravity = Gravity.CENTER
+      addView(textButton("Retry") {
+        if (hasPermission(Manifest.permission.CAMERA)) bindCamera()
+        else requestPermissions(includeMicrophone = false)
+      })
+      appSettingsButton = textButton("App settings", ::openAppSettings)
+      addView(appSettingsButton, LinearLayout.LayoutParams(-2, dp(40)).apply { marginStart = dp(8) })
+    }
+    addView(cameraActions, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
+    zoomRow = LinearLayout(this@VideoPromptActivity).apply { gravity = Gravity.CENTER }
+    addView(zoomRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+
+    timerText = label("● 00:00", 12f).apply {
+      gravity = Gravity.CENTER
+      background = rounded(SCRIM, 12)
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+    }
+    idleSettingsButton = iconButton(R.drawable.ic_video_tune, "Prompt settings") { showSettings(true) }
+    recordingSettingsButton = iconButton(R.drawable.ic_video_tune, "Prompt settings") { showSettings(true) }
+    flipButton = iconButton(R.drawable.ic_video_flip, "Switch camera") {
+      if (canFlip && !captureInProgress() && !bindingCamera) {
+        frontCamera = !frontCamera
+        bindCamera()
+      }
+    }
+    recordShape = View(this@VideoPromptActivity)
+    recordButton = FrameLayout(this@VideoPromptActivity).apply {
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setStroke(dp(4), Color.WHITE)
+      }
+      addView(recordShape, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
+      isClickable = true
+      isFocusable = true
+      isEnabled = false
+      setOnClickListener { toggleRecording() }
+    }
+    val leftSlot = FrameLayout(this@VideoPromptActivity).apply {
+      addView(idleSettingsButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+      addView(timerText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+    }
+    val rightSlot = FrameLayout(this@VideoPromptActivity).apply {
+      addView(flipButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+      addView(recordingSettingsButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+    }
+    buttonRow = LinearLayout(this@VideoPromptActivity).apply {
+      gravity = Gravity.CENTER
+      addView(leftSlot, LinearLayout.LayoutParams(dp(96), dp(56)))
+      addView(recordButton, LinearLayout.LayoutParams(dp(76), dp(76)).apply {
+        setMargins(dp(20), dp(8), dp(20), dp(8))
+      })
+      addView(rightSlot, LinearLayout.LayoutParams(dp(96), dp(56)))
+    }
+    addView(buttonRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+  }
+
+  private fun buildSheet(): ScrollView {
+    val content = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(20), dp(8), dp(20), dp(12))
+    }
+    content.addView(LinearLayout(this).apply {
+      gravity = Gravity.CENTER_VERTICAL
+      addView(label("Prompt settings", 14f), LinearLayout.LayoutParams(0, -2, 1f))
+      addView(iconButton(R.drawable.ic_video_close, "Close settings") { showSettings(false) },
+        LinearLayout.LayoutParams(dp(40), dp(40)))
+    })
+    addSetting(content, "Size", SIZE_MAX - SIZE_MIN, textSizeSp - SIZE_MIN) { progress, value ->
+      val size = SIZE_MIN + progress
+      value.text = size.toString()
+      if (size != textSizeSp) {
+        rememberAnchor()
+        textSizeSp = size
+        promptText.textSize = size.toFloat()
+        publishResult()
+      }
+    }
+    addSetting(content, "Speed", SPEED_MAX - SPEED_MIN, speed - SPEED_MIN) { progress, value ->
+      speed = SPEED_MIN + progress
+      value.text = speed.toString()
+      publishResult()
+    }
+    val zoom = addSetting(content, "Zoom", 100, 0) { _, value -> value.text = zoomLabel(zoomRatio) }
+    zoomSettingRow = zoom.first
+    zoomSlider = zoom.second
+    zoomValue = zoom.third
+    zoomSlider.setOnSeekBarChangeListener(seekListener { progress ->
+      // Logarithmic steps feel even across the whole zoom range.
+      setZoom(minZoom * (maxZoom / minZoom).pow(progress / 100f), moveSlider = false)
+    })
+    countdownSlider = addSetting(content, "Countdown", COUNTDOWN_MAX, countdownSeconds) { progress, value ->
+      countdownSeconds = progress
+      value.text = "${progress}s"
+      getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_COUNTDOWN, progress).apply()
+    }.second
+
+    playButton = iconButton(R.drawable.ic_video_play, "Run text") { if (scrolling) stopText() else startText() }
+    content.addView(LinearLayout(this).apply {
+      gravity = Gravity.CENTER
+      val buttons = listOf(
+        iconButton(R.drawable.ic_video_restart, "Back to start") { promptScroll.scrollTo(0, 0) },
+        iconButton(R.drawable.ic_video_rewind, "Rewind text") { skipText(-1) },
+        playButton,
+        iconButton(R.drawable.ic_video_forward, "Forward text") { skipText(1) }
+      )
+      buttons.forEach {
+        addView(it, LinearLayout.LayoutParams(dp(48), dp(48)).apply { setMargins(dp(10), 0, dp(10), 0) })
+      }
+    }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+    return ScrollView(this).apply {
+      background = rounded(SHEET, 20)
+      isClickable = true
+      visibility = View.GONE
+      addView(content, FrameLayout.LayoutParams(-1, -2))
+    }
+  }
+
+  private fun addSetting(
+    parent: LinearLayout,
+    name: String,
+    range: Int,
+    initial: Int,
+    onChange: (Int, TextView) -> Unit
+  ): Triple<View, SeekBar, TextView> {
+    val value = label("", 13f).apply { gravity = Gravity.END }
+    val slider = SeekBar(this).apply {
+      max = range
+      progress = initial
+      progressTintList = ColorStateList.valueOf(RUST)
+      thumbTintList = ColorStateList.valueOf(RUST)
+      progressBackgroundTintList = ColorStateList.valueOf(MUTED)
+      contentDescription = name
+    }
+    slider.setOnSeekBarChangeListener(seekListener { onChange(it, value) })
+    onChange(initial, value)
+    val row = LinearLayout(this).apply {
+      gravity = Gravity.CENTER_VERTICAL
+      addView(label(name, 12f).apply { setTextColor(MUTED) }, LinearLayout.LayoutParams(dp(88), -2))
+      addView(slider, LinearLayout.LayoutParams(0, dp(44), 1f))
+      addView(value, LinearLayout.LayoutParams(dp(48), -2))
+    }
+    parent.addView(row)
+    return Triple(row, slider, value)
+  }
+
+  private fun seekListener(onUser: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
+    override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+      if (fromUser) onUser(progress)
+    }
+    override fun onStartTrackingTouch(bar: SeekBar) = Unit
+    override fun onStopTrackingTouch(bar: SeekBar) = Unit
+  }
+
+  // Portrait stacks the controls under the script; landscape moves them to the right side.
+  private fun applyOrientation() {
+    val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    overlay.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+    mainColumn.layoutParams =
+      if (landscape) LinearLayout.LayoutParams(0, -1, 1f) else LinearLayout.LayoutParams(-1, 0, 1f)
+    dock.layoutParams =
+      if (landscape) LinearLayout.LayoutParams(dp(220), -1) else LinearLayout.LayoutParams(-1, -2)
+    buttonRow.orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+    sheet.layoutParams = if (landscape) {
+      FrameLayout.LayoutParams(dp(360), -2, Gravity.END or Gravity.BOTTOM)
+    } else {
+      FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+    }
+  }
+
+  private fun showSettings(show: Boolean) {
+    sheet.visibility = if (show) View.VISIBLE else View.GONE
+    dock.visibility = if (show) View.INVISIBLE else View.VISIBLE
+  }
+
+  // Sends speed and size back to the reading screen when this screen closes.
+  private fun publishResult() {
+    setResult(RESULT_OK, Intent().putExtra(EXTRA_SPEED, speed).putExtra(EXTRA_TEXT_SIZE, textSizeSp))
+  }
+
+  private fun rememberAnchor() {
+    if (pendingAnchor != null) return
+    val layout = promptText.layout ?: return
+    val y = promptScroll.scrollY
+    val line = layout.getLineForVertical(y)
+    val height = (layout.getLineBottom(line) - layout.getLineTop(line)).coerceAtLeast(1)
+    pendingAnchor = layout.getLineStart(line) to ((y - layout.getLineTop(line)).toFloat() / height)
+  }
+
+  private fun restoreAnchor() {
+    val anchor = pendingAnchor ?: return
+    promptScroll.post {
+      val layout = promptText.layout ?: return@post
+      val line = layout.getLineForOffset(anchor.first)
+      val height = layout.getLineBottom(line) - layout.getLineTop(line)
+      promptScroll.scrollTo(0, layout.getLineTop(line) + (anchor.second * height).roundToInt())
+      pendingAnchor = null
+    }
+  }
+
+  private fun skipText(direction: Int) {
+    promptScroll.scrollBy(0, (direction * promptScroll.height * SKIP_RATIO).toInt())
+  }
+
+  private fun observeZoom(bound: Camera) {
+    bound.cameraInfo.zoomState.observe(this) { zoom ->
+      zoomRatio = zoom.zoomRatio
+      if (minZoom != zoom.minZoomRatio || maxZoom != zoom.maxZoomRatio || zoomRow.childCount == 0) {
+        minZoom = zoom.minZoomRatio
+        maxZoom = zoom.maxZoomRatio
+        buildZoomChips()
+      }
+      renderZoom(moveSlider = false)
+    }
+  }
+
+  private fun setZoom(ratio: Float, moveSlider: Boolean = true) {
+    val active = camera ?: return
+    zoomRatio = ratio.coerceIn(minZoom, maxZoom)
+    active.cameraControl.setZoomRatio(zoomRatio)
+    renderZoom(moveSlider)
+  }
+
+  // Offers only the presets this lens supports.
+  private fun buildZoomChips() {
+    zoomRow.removeAllViews()
+    val wide = if (minZoom < 0.99f) listOf(minZoom) else emptyList()
+    zoomPresets = wide + listOf(1f, 2f, 5f).filter { it >= minZoom && it <= maxZoom }
+    if (zoomPresets.size > 1) {
+      zoomPresets.forEach { preset ->
+        zoomRow.addView(textButton(zoomLabel(preset)) { setZoom(preset) },
+          LinearLayout.LayoutParams(dp(42), dp(40)).apply { setMargins(dp(2), 0, dp(2), 0) })
+      }
+    }
+    zoomSettingRow.visibility = if (maxZoom > minZoom) View.VISIBLE else View.GONE
+    renderZoom(moveSlider = true)
+  }
+
+  private fun renderZoom(moveSlider: Boolean) {
+    zoomValue.text = zoomLabel(zoomRatio)
+    if (moveSlider && maxZoom > minZoom) {
+      zoomSlider.progress = (ln(zoomRatio / minZoom) / ln(maxZoom / minZoom) * 100f).roundToInt()
+    }
+    val selected = zoomPresets.indexOfLast { zoomRatio >= it - 0.01f }
+    for (index in 0 until zoomRow.childCount) {
+      val chip = zoomRow.getChildAt(index) as TextView
+      chip.text = zoomLabel(if (index == selected) zoomRatio else zoomPresets[index])
+      chip.setTextColor(if (index == selected) RUST else INK)
+    }
+  }
+
+  private fun zoomLabel(ratio: Float): String {
+    val rounded = (ratio * 10).roundToInt() / 10f
+    return if (rounded % 1f == 0f) "${rounded.toInt()}×" else String.format(Locale.US, "%.1f×", rounded)
+  }
+
+  private fun label(value: String, size: Float) = TextView(this).apply {
+    text = value
+    textSize = size
+    typeface = uiFont
+    setTextColor(INK)
+  }
+
+  private fun rounded(color: Int, radiusDp: Int) = GradientDrawable().apply {
+    setColor(color)
+    cornerRadius = dp(radiusDp).toFloat()
+  }
+
+  private fun pressable(radiusDp: Int) =
+    RippleDrawable(ColorStateList.valueOf(LINE_STRONG), rounded(SCRIM, radiusDp), null)
+
+  private fun textButton(value: String, action: () -> Unit) = label(value, 12f).apply {
+    gravity = Gravity.CENTER
+    background = pressable(20)
+    minHeight = dp(40)
+    setPadding(dp(4), 0, dp(4), 0)
+    isClickable = true
+    isFocusable = true
+    setOnClickListener { action() }
+  }
+
+  private fun iconButton(icon: Int, description: String, action: () -> Unit) = ImageButton(this).apply {
+    setImageResource(icon)
+    imageTintList = ColorStateList.valueOf(INK)
+    background = pressable(24)
+    contentDescription = description
     setOnClickListener { action() }
   }
 
@@ -293,6 +714,8 @@ class VideoPromptActivity : AppCompatActivity() {
     bindingCamera = true
     recordButton.isEnabled = false
     flipButton.isEnabled = false
+    camera?.cameraInfo?.zoomState?.removeObservers(this)
+    camera = null
     val future = ProcessCameraProvider.getInstance(this)
     future.addListener({
       try {
@@ -321,7 +744,10 @@ class VideoPromptActivity : AppCompatActivity() {
           .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
           .build()
         provider.unbindAll()
-        provider.bindToLifecycle(this, selector, preview, capture)
+        val bound = provider.bindToLifecycle(this, selector, preview, capture)
+        camera = bound
+        zoomRow.removeAllViews()
+        observeZoom(bound)
         cameraProvider = provider
         videoCapture = capture
         canFlip = hasFront && hasBack
@@ -340,14 +766,36 @@ class VideoPromptActivity : AppCompatActivity() {
   }
 
   private fun toggleRecording() {
-    if (state == CaptureState.Recording) {
-      requestRecordingStop()
-      return
+    when (state) {
+      CaptureState.Recording -> requestRecordingStop()
+      CaptureState.Countdown -> cancelCountdown()
+      CaptureState.Ready, CaptureState.Error -> startCountdown()
+      else -> Unit
     }
-    if (state != CaptureState.Ready && state != CaptureState.Error) return
-    val capture = videoCapture ?: return
-    state = CaptureState.Starting
+  }
+
+  private fun startCountdown() {
+    if (videoCapture == null) return
+    stopText()
+    showSettings(false)
+    state = CaptureState.Countdown
     statusMessage = null
+    countdownRemaining = countdownSeconds
+    renderCameraState()
+    countdownTick.run()
+  }
+
+  private fun cancelCountdown() {
+    if (state != CaptureState.Countdown) return
+    countdownText.removeCallbacks(countdownTick)
+    countdownText.visibility = View.GONE
+    state = CaptureState.Ready
+    renderCameraState()
+  }
+
+  private fun startRecording() {
+    val capture = videoCapture ?: return cancelCountdown()
+    state = CaptureState.Starting
     renderCameraState()
     lockCaptureOrientation()
     capture.targetRotation = previewView.display?.rotation ?: Surface.ROTATION_0
@@ -425,31 +873,48 @@ class VideoPromptActivity : AppCompatActivity() {
     val hasCameraPermission = hasPermission(Manifest.permission.CAMERA)
     val hasMicrophonePermission = hasPermission(Manifest.permission.RECORD_AUDIO)
     microphoneText.visibility = if (hasMicrophonePermission) View.GONE else View.VISIBLE
+    countdownSlider.isEnabled = !captureInProgress()
     cameraActions.visibility = if (!hasCameraPermission || state == CaptureState.Error) View.VISIBLE else View.GONE
-    settingsButton.visibility = if (!hasCameraPermission) View.VISIBLE else View.GONE
-    recordDot.visibility = if (state == CaptureState.Recording) View.VISIBLE else View.INVISIBLE
-
-    statusText.text = statusMessage ?: when (state) {
-      CaptureState.Ready -> "Ready"
+    appSettingsButton.visibility = if (!hasCameraPermission) View.VISIBLE else View.GONE
+    val message = statusMessage ?: when (state) {
       CaptureState.Starting -> "Starting…"
-      CaptureState.Recording -> "Recording"
       CaptureState.Saving -> "Saving…"
       CaptureState.Error -> "Camera unavailable"
+      else -> null
     }
-    recordButton.text = when (state) {
-      CaptureState.Starting -> "Starting…"
-      CaptureState.Recording -> "Stop"
-      CaptureState.Saving -> "Saving…"
+    statusText.text = message.orEmpty()
+    statusText.visibility = if (message == null) View.GONE else View.VISIBLE
+
+    val idle = state == CaptureState.Ready || state == CaptureState.Error
+    val capturing = state == CaptureState.Starting || state == CaptureState.Recording ||
+      state == CaptureState.Saving
+    backButton.visibility = if (idle) View.VISIBLE else View.INVISIBLE
+    idleSettingsButton.visibility = if (idle) View.VISIBLE else View.INVISIBLE
+    flipButton.visibility = if (idle) View.VISIBLE else View.INVISIBLE
+    timerText.visibility = if (capturing) View.VISIBLE else View.INVISIBLE
+    recordingSettingsButton.visibility = if (capturing) View.VISIBLE else View.INVISIBLE
+
+    // A red circle starts the recording; a red square stops it.
+    val active = capturing || state == CaptureState.Countdown
+    recordShape.background = rounded(RECORD_RED, if (active) 6 else 29)
+    recordShape.scaleX = if (active) 0.6f else 1f
+    recordShape.scaleY = recordShape.scaleX
+    recordButton.contentDescription = when (state) {
+      CaptureState.Countdown -> "Cancel countdown"
+      CaptureState.Starting, CaptureState.Recording -> "Stop recording"
       else -> "Record"
     }
     recordButton.isEnabled = videoCapture != null &&
-      (state == CaptureState.Ready || state == CaptureState.Recording || state == CaptureState.Error)
+      (idle || state == CaptureState.Countdown || state == CaptureState.Recording)
+    recordButton.alpha = if (recordButton.isEnabled) 1f else 0.4f
     flipButton.isEnabled = canFlip && state == CaptureState.Ready && !bindingCamera
-    if (state != CaptureState.Recording) timerText.text = "00:00"
+    flipButton.alpha = if (flipButton.isEnabled) 1f else 0.4f
+    if (state != CaptureState.Recording && state != CaptureState.Saving) timerText.text = "● 00:00"
   }
 
   private fun refreshPermissions() {
     if (!hasPermission(Manifest.permission.CAMERA)) {
+      cancelCountdown()
       releaseCamera()
       state = CaptureState.Error
       statusMessage = "Camera permission required"
@@ -478,6 +943,7 @@ class VideoPromptActivity : AppCompatActivity() {
 
   private fun requestExit() {
     when (state) {
+      CaptureState.Countdown -> cancelCountdown()
       CaptureState.Starting, CaptureState.Recording -> {
         if (exitConfirmation?.isShowing == true) return
         exitConfirmation = AlertDialog.Builder(this)
@@ -498,8 +964,7 @@ class VideoPromptActivity : AppCompatActivity() {
     }
   }
 
-  private fun captureInProgress() =
-    state == CaptureState.Starting || state == CaptureState.Recording || state == CaptureState.Saving
+  private fun captureInProgress() = state != CaptureState.Ready && state != CaptureState.Error
 
   private fun lockCaptureOrientation() {
     if (orientationBeforeCapture != null) return
@@ -514,6 +979,8 @@ class VideoPromptActivity : AppCompatActivity() {
   }
 
   private fun releaseCamera() {
+    camera?.cameraInfo?.zoomState?.removeObservers(this)
+    camera = null
     cameraProvider?.unbindAll()
     cameraProvider = null
     videoCapture = null
@@ -569,7 +1036,8 @@ class VideoPromptActivity : AppCompatActivity() {
     scrolling = true
     lastFrameNanos = 0L
     scrollRemainderPx = 0f
-    runButton.text = "Pause text"
+    playButton.setImageResource(R.drawable.ic_video_pause)
+    playButton.contentDescription = "Pause text"
     promptScroll.postOnAnimation(scrollFrame)
   }
 
@@ -578,7 +1046,8 @@ class VideoPromptActivity : AppCompatActivity() {
     lastFrameNanos = 0L
     scrollRemainderPx = 0f
     promptScroll.removeCallbacks(scrollFrame)
-    runButton.text = "Run text"
+    playButton.setImageResource(R.drawable.ic_video_play)
+    playButton.contentDescription = "Run text"
   }
 
   private fun hasPermission(permission: String) =
